@@ -91,7 +91,7 @@ export class MyMCP extends McpAgent<Env, Record<string, never>, Props> {
 					.describe(
 						"トラッカー数値 ID。プロジェクトで有効なもののみ有効(無効な ID は Redmine が黙って別トラッカーに差し替える。get_project で有効トラッカーを確認できる)",
 					),
-				priority_id: z.number().int().optional().describe("優先度数値 ID"),
+				priority_id: z.number().int().optional().describe("優先度数値 ID(list_metadata の priorities で確認)"),
 				assigned_to_id: z.number().int().optional().describe("担当者の数値 ID"),
 				parent_issue_id: z.number().int().optional().describe("親チケット ID(サブタスク化)"),
 				custom_fields: z
@@ -152,7 +152,13 @@ export class MyMCP extends McpAgent<Env, Record<string, never>, Props> {
 						"トラッカー数値 ID。プロジェクトで有効なもののみ有効(無効な ID は Redmine が 204 のまま黙って無視する。get_project で有効トラッカーを確認できる)",
 					),
 				assigned_to_id: z.number().int().optional(),
-				priority_id: z.number().int().optional(),
+				priority_id: z
+					.number()
+					.int()
+					.optional()
+					.describe(
+						"優先度数値 ID(list_metadata の priorities で確認)。親チケットの優先度が子チケットから算出される設定だと反映されないので、その場合は warning を返す",
+					),
 				done_ratio: z.number().int().min(0).max(100).optional().describe("進捗率(0-100)"),
 				custom_fields: z
 					.array(z.object({ id: z.number().int(), value: z.string() }))
@@ -180,18 +186,33 @@ export class MyMCP extends McpAgent<Env, Record<string, never>, Props> {
 					return text(JSON.stringify({ error: "更新内容が空です" }));
 				}
 				const raw = await api("PUT", `/issues/${issue_id}.json`, undefined, { issue });
-				// Redmine はプロジェクトで無効な tracker_id を 204 のまま黙って無視するため、読み返して検証する
-				if (rest.tracker_id != null) {
+				// Redmine は反映できない値(プロジェクトで無効な tracker_id、子チケットから算出される親の priority_id)を
+				// 204 のまま黙って無視するため、読み返して検証する
+				if (rest.tracker_id != null || rest.priority_id != null) {
 					try {
 						const result = JSON.parse(raw);
 						if (result?.ok) {
 							const current = JSON.parse(await api("GET", `/issues/${issue_id}.json`));
-							const actual = current?.issue?.tracker?.id;
-							if (actual != null && actual !== rest.tracker_id) {
-								result.warning =
+							const warnings: string[] = [];
+							const tracker = current?.issue?.tracker;
+							if (rest.tracker_id != null && tracker?.id != null && tracker.id !== rest.tracker_id) {
+								warnings.push(
 									`指定した tracker_id=${rest.tracker_id} はこのプロジェクトで無効なため反映されず、` +
-									`トラッカーは「${current.issue.tracker.name}」(id=${actual})のままです。` +
-									`get_project で有効トラッカーを確認し、必要なら update_project の tracker_ids で追加してください`;
+										`トラッカーは「${tracker.name}」(id=${tracker.id})のままです。` +
+										`get_project で有効トラッカーを確認し、必要なら update_project の tracker_ids で追加してください`,
+								);
+							}
+							const priority = current?.issue?.priority;
+							if (rest.priority_id != null && priority?.id != null && priority.id !== rest.priority_id) {
+								warnings.push(
+									`指定した priority_id=${rest.priority_id} は反映されず、優先度は「${priority.name}」(id=${priority.id})のままです。` +
+										"子チケットを持つ親チケットは、Redmine の設定(管理 → 設定 → チケットトラッキング → 親チケットの優先度)が" +
+										"「子チケットの値から算出」だと優先度を直接変えられません。子チケット側の優先度を変えるか、その設定を「子チケットから独立」にしてください。" +
+										"親子関係が無い場合は、ワークフローで優先度が読み取り専用になっていないか、priority_id が list_metadata の有効な優先度かを確認してください",
+								);
+							}
+							if (warnings.length > 0) {
+								result.warning = warnings.join("\n");
 								return text(JSON.stringify(result));
 							}
 						}
